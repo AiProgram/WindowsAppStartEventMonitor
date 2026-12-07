@@ -16,6 +16,9 @@
 | [docs/阶段0-可行性探针.md](./docs/阶段0-可行性探针.md) | **阶段 0 实现说明与实测结论**：三个探针工具、四个必须修正的前提假设（事件名本地化、时间戳时区、2 秒投递延迟、字段缺失）、实测覆盖率、已知缺陷 | 7 节 |
 | [docs/阶段0-实测-覆盖率.md](./docs/阶段0-实测-覆盖率.md) | 阶段 0 的一次完整实测样本（12 应用、覆盖率表、时间线原始数据） | 实测报告 |
 | [docs/阶段0-实测-Edge扇出.md](./docs/阶段0-实测-Edge扇出.md) | Edge 冷启动的多进程扇出专项实测（12 个进程 / 一次动作、ppid 归并、OpenProcess 拒绝） | 实测报告 |
+| [docs/阶段0-简化实现-C++无UIA.md](./docs/阶段0-简化实现-C++无UIA.md) | **简化实现（纯 C++ / 无 UIA）**：砍掉 UIA 后的数据契约、816 行实现、与 C# 版的逐项对照、`t1c−t1a` 口径 | 设计 + 实测 |
+| [docs/阶段0-实测-C++简化版.md](./docs/阶段0-实测-C++简化版.md) | C++ 简化版的覆盖率与时间线样本 | 实测报告 |
+| [docs/阶段0-实测-对照CSharp.md](./docs/阶段0-实测-对照CSharp.md) | 同一场景下 C# 探针的对照样本 | 实测报告 |
 
 ## 核心结论（摘要）
 
@@ -63,7 +66,28 @@ Session 0（SYSTEM / 服务）                     Session 1..N（交互会话�
 
 温度分类与启动耗时里程碑（T1a–T1f）**正交，必须分别记录**：不可用温度推断里程碑，也不可用里程碑反推温度。
 
-## 阶段 0 探针（已实现）
+## 两条实现路线
+
+本仓库同时保留两套实现，用同一批实测数据互相验证：
+
+| 路线 | 代码 | 依赖 | 结论 |
+|---|---|---|---|
+| **A. C# 探针**（阶段 0 原始验证） | `src/`（4 个工具，.NET 11） | .NET 运行时可免（AOT 可单文件），需 NuGet | 证明信号可用、暴露四个前提陷阱 |
+| **B. 纯 C++ 简化版**（无 UIA） | `cpp/`（agent + fusion，816 行） | 仅 MSVC + Windows SDK | 与 A 的归因结果逐项一致（14 动作 = 5A/5B/4C） |
+
+```powershell
+# A 路线
+dotnet build AppObs.Probe.slnx -c Release
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-phase0.ps1 -DurationSeconds 60
+
+# B 路线（C++ agent + fusion，产物 < 600KB）
+powershell -ExecutionPolicy Bypass -File .\cpp\build.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-simplified.ps1 -DurationSeconds 55
+```
+
+**简化版放弃了什么**：只测到 `t1c` 首次可见，`t1e`（内容稳定）/`t1f`（可交互）标记为 `degraded`；`confidence` 上限 0.8。**保留了什么**：A/B/C 归因、T1a/T1b/T1c、进程树扇出。详见 [docs/阶段0-简化实现-C++无UIA.md](./docs/阶段0-简化实现-C++无UIA.md)。
+
+## 阶段 0 探针（C# 版）
 
 ```powershell
 dotnet build AppObs.Probe.slnx -c Release

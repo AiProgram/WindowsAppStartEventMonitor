@@ -5,6 +5,9 @@ obj/
 # 探针运行输出（JSONL、计数器、报告）
 out/
 
+# C++ 构建产物
+build/
+
 # 用户级文件
 *.user
 *.suo
