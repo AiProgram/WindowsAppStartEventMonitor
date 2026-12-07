@@ -9,7 +9,8 @@
 
 param(
     [int]$DurationSeconds = 40,
-    [string]$OutDir = "out"
+    [string]$OutDir = "out",
+    [string]$Tag = "r1"
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,13 +25,13 @@ foreach ($p in @($etw, $agent, $fusion)) { if (-not (Test-Path $p)) { throw "缺
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
 $out = (Resolve-Path $OutDir).Path
 
-$etwOut = Join-Path $out "human-etw.jsonl"
-$etwCounters = Join-Path $out "human-etw.counters.json"
-$agentOut = Join-Path $out "human-agent.jsonl"
-$bat = Join-Path $out "human-etw.bat"
+$etwOut = Join-Path $out "human-$Tag-etw.jsonl"
+$etwCounters = Join-Path $out "human-$Tag-etw.counters.json"
+$agentOut = Join-Path $out "human-$Tag-agent.jsonl"
+$bat = Join-Path $out "human-$Tag-etw.bat"
 
 $body = @(
-  "`"$etw`" -d $DurationSeconds -o `"$etwOut`" --counters `"$etwCounters`" > `"$out\human-etw.log`" 2>&1",
+  "`"$etw`" -d $DurationSeconds -o `"$etwOut`" --counters `"$etwCounters`" > `"$out\human-$Tag-etw.log`" 2>&1",
   "exit"
 ) -join "`r`n"
 Set-Content -Path $bat -Value $body -Encoding OEM
@@ -58,7 +59,7 @@ $agentProc.WaitForExit(($DurationSeconds + 20) * 1000) | Out-Null
 $elev.WaitForExit(($DurationSeconds + 25) * 1000) | Out-Null
 
 Write-Host "=== 3/3 统计 ==="
-& $fusion --etw $etwOut --agent $agentOut -o (Join-Path $out "launches-human.jsonl") --md (Join-Path $out "coverage-human.md") --title "真人点击验证"
+& $fusion --etw $etwOut --agent $agentOut -o (Join-Path $out "launches-human-$Tag.jsonl") --md (Join-Path $out "coverage-human-$Tag.md") --title "真人点击验证（$Tag）"
 
 $fg = Get-Content $agentOut -Encoding UTF8 | Where-Object { $_ -match '"kind":"Foreground"' } | ForEach-Object { $_ | ConvertFrom-Json }
 $withInput = @($fg | Where-Object { $_.inputAgeMs -ne $null -and $_.inputAgeMs -le 300 })
@@ -70,6 +71,6 @@ if ($withInput.Count -gt 0) {
     $ages = $withInput | ForEach-Object { [int]$_.inputAgeMs } | Sort-Object
     Write-Host ("lastInput 年龄(ms)  : " + ($ages -join ', '))
 }
-$launches = Get-Content (Join-Path $out "launches-human.jsonl") -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json }
+$launches = Get-Content (Join-Path $out "launches-human-$Tag.jsonl") -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json }
 $byInput = @($launches | Where-Object { $_.t0Source -eq 'lastInput' })
 Write-Host "T0 采用 lastInput    : $($byInput.Count) / $($launches.Count)"
