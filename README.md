@@ -73,7 +73,7 @@ Session 0（SYSTEM / 服务）                     Session 1..N（交互会话�
 | 路线 | 代码 | 依赖 | 结论 |
 |---|---|---|---|
 | **A. C# 探针**（阶段 0 原始验证） | `src/`（4 个工具，.NET 11） | .NET 运行时可免（AOT 可单文件），需 NuGet | 证明信号可用、暴露四个前提陷阱 |
-| **B. 纯 C++ 简化版**（无 UIA） | `cpp/`（agent + fusion，816 行） | 仅 MSVC + Windows SDK | 与 A 的归因结果逐项一致（14 动作 = 5A/5B/4C） |
+| **B. 纯 C++ 简化版**（无 UIA） | `cpp/`（agent + collector + fusion，约 1150 行） | 仅 MSVC + Windows SDK | 归因与 A 一致；UWP 跳转 / PPID 归并 / ETW 自报闭环已验证 |
 
 ```powershell
 # A 路线
@@ -83,6 +83,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo-phase0.ps1 -DurationSeco
 # B 路线（C++ agent + fusion，产物 < 600KB）
 powershell -ExecutionPolicy Bypass -File .\cpp\build.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\demo-simplified.ps1 -DurationSeconds 55
+
+# B 路线的 ETW 自报闭环验证（logman 建会话 → agent 自报 → TDH 解码 ETL）
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-etl-loop.ps1 -DurationSeconds 28
 ```
 
 **简化版放弃了什么**：只测到 `t1c` 首次可见，`t1e`（内容稳定）/`t1f`（可交互）标记为 `degraded`；`confidence` 上限 0.8。**保留了什么**：A/B/C 归因、T1a/T1b/T1c、进程树扇出。详见 [docs/阶段0-简化实现-C++无UIA.md](./docs/阶段0-简化实现-C++无UIA.md)。
@@ -110,7 +113,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo-phase0.ps1 -D
 - **实时投递延迟约 2 秒**（P50 1998ms）：用回调时刻当 `T1a` 会系统性高估。
 - **`ProcessStart` v4 不含镜像路径与包身份**：必须 `OpenProcess` + `QueryFullProcessImageNameW` + `GetPackageFullName` 补齐（实测拒绝率 0/21）。
 - **覆盖率**：12 个用户动作中 A 级（ETW 与窗口同 PID）25–38%，其余为宿主归并（B）与复用/热启动（C）。
-- **多报是数量级问题**：Edge 一次冷启动产生 **12 个应用级进程**（11 × `msedge.exe` + 1 × `identity_helper.exe`），全部挂在同一主进程下；不归并就是 12 次「打开应用」。
+- **多报是数量级问题**：Edge 一次冷启动产生 **12 个应用级进程**（11 × msedge.exe + 1 × identity_helper.exe），全部挂在同一主进程下；不归并就是 12 次「打开应用」。
+- **ETW 自报闭环成立**：agent 打 TraceLogging，服务侧 TDH 解码，ETL 回放与直写逐条一致（408/408）。
+- **GetLastInputInfo 只对真实点击有效**：脚本拉起应用的场景只有 1/11 能命中，其余必须回退到前台事件。
 
 ## 适用范围与免责
 

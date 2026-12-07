@@ -1,122 +1,124 @@
 # 阶段 0 · 简化实现（纯 C++ / 无 UIA）设计与实测
 
-> 本文是「接受**启动耗时只到首次可见**、不做到内容稳定/可交互」之后的落地 demo。
-> 目标不是替换主报告，而是回答一个问题：**砍掉 UIA 之后，能不能用一套纯 C++ 工具链把归因和首次可见耗时做出来？**
-> 结论：**能，且与现有 C# 探针的观测结果逐项一致。**
+> 接受「启动耗时只到**首次可见**、不做到内容稳定/可交互」之后的落地实现。
+> 结论：**纯 C++ 能做完归因与首次可见耗时**；UWP 跳转、PPID 归并、ETW 自报闭环三项已验证。
 
-## 1. 明确的边界（先说放弃了什么）
+## 1. 边界（明确了不做什么）
 
-| 能力 | 本实现 | 说明 |
+| 能力 | 状态 | 说明 |
 |---|---|---|
-| 用户意图归因（A/B/C 三级） | ✅ | 与 C# 探针同口径 |
-| T1a 进程创建 | ✅ | 来自 ETW |
-| T1b 主窗口创建 | ✅ | WinEvent `OBJECT_CREATE` + Shell hook |
+| A/B 级归因 | ✅ | A 直接命中，B1 由窗口所属进程拉起，B2 由已知发起者拉起 |
+| T1a 进程创建 | ✅ | ETW `ProcessStart` |
+| T1b 主窗口创建 | ✅ | `OBJECT_CREATE` + Shell hook |
 | **T1c 首次可见** | ✅ | `OBJECT_SHOW` + `IsWindowVisible` + `DwmGetWindowAttribute(CLOAKED)` |
-| T1d 首帧 | ❌ | 输出 `firstFrame: unobserved`（与主报告默认档一致） |
+| T1d 首帧 | ❌ | `firstFrame: unobserved` |
 | **T1e 内容稳定** | ❌ | `degraded: t1e:unobserved` |
-| **T1f 可交互** | ⚠️ 启发式 | `GetGUIThreadInfo` 的 `QS_*` 位 + `SendMessageTimeout(WM_NULL)`，标 `t1f:heuristic` |
-| UIA/MSAA/COM | ❌ | 完全不引用 `uiautomation.h` / `oleacc.h` |
-
-**因此 `confidence` 公式里「稳定判据可靠」那 0.2 分固定拿不到**，实测平均 confidence 0.64，A 级行 0.80。
+| **T1f 可交互** | ⚠️ | `GetGUIThreadInfo` 的 `QS_*` 位 + `SendMessageTimeout(WM_NULL)`，标 `t1f:heuristic` |
+| UIA / MSAA / COM | ❌ | 不引用 `uiautomation.h` / `oleacc.h` |
 
 ## 2. 实现
 
 ```
 cpp/
-  common.h           QPC 时钟、UTF-8、JSONL 写出、标题脱敏
-  agent/agent.cpp    用户会话侧：WinEvent + Shell hook + 可交互近似 + TraceLogging 自报
-  fusion/fusion.cpp  融合：ETW 进程事实 + agent 窗口事实 → launch 记录与报告
-  build.ps1          直接用 cl.exe（经 vcvars64），不引入 CMake
+  common.h            QPC 时钟、FILETIME↔QPC、UTF-8、JSONL、标题脱敏
+  agent/agent.cpp     用户会话：WinEvent + Shell hook + UWP 跳转 + 可交互近似 + TraceLogging 自报
+  collector/collector.cpp  服务侧：TDH 消费 agent 的 ETW 自报（实时会话 / 离线 ETL 两种模式）
+  fusion/fusion.cpp   融合：归因 + T0/T1a/T1b/T1c + 覆盖率报告
+  build.ps1           直接用 cl.exe（经 vcvars64），不引 CMake
 scripts/
-  demo-simplified.ps1  C# 与 C++ 两套 agent 并行跑同一场景的对照实验
+  demo-simplified.ps1   C#/C++ 同场景对照（一次 UAC 启动 etw-proc + collector）
+  demo-etl-loop.ps1     ETW 闭环验证：logman 建会话 → agent 自报 → collector 解码 ETL
 ```
 
-### 2.1 agent 的职责（205 行）
+**代码规模**：`common.h` 190 行 + `agent.cpp` 240 行 + `collector.cpp` 230 行 + `fusion.cpp` 490 行 ≈ **1150 行**，零第三方依赖，产物合计 < 800KB。
 
-1. `SetWinEventHook(WINEVENT_OUTOFCONTEXT)`：`EVENT_SYSTEM_FOREGROUND` + `OBJECT_CREATE/SHOW/DESTROY/CLOAKED/UNCLOAKED`
-2. `RegisterShellHookWindow`：隐藏顶层窗口 + 自建消息泵（`GetMessage/DispatchMessage`，约 30 行）
-3. 每条事件补齐：`GetWindowThreadProcessId` / `GetClassNameW` / `GetWindowTextW`（脱敏）/ `IsWindowVisible` / `GetAncestor(GA_ROOT)` / `DwmGetWindowAttribute(DWMWA_CLOAKED)`
-4. 前台事件额外做「可交互」近似：
-   - `GetGUIThreadInfo` 取前台线程 `flags`，有 `QS_KEY|QS_MOUSEBUTTON|QS_MOUSEMOVE|QS_PAINT|QS_SENDMESSAGE` 就标 `queueBusy: true`
-   - `SendMessageTimeout(hwnd, WM_NULL, SMTO_ABORTIFHUNG, 200ms)` 量 `respondMs`
-5. 上行两条路：
-   - **JSONL 落盘**（对账用）
-   - **TraceLogging ETW 自报**（`--tl`，生产形态：服务在自己的会话里直接收，不需要命名管道）
+## 3. 本轮三项增补
 
-### 2.2 fusion 的职责（430 行）
+### 3.1 UWP 宿主跳转（替代 UIA 的 `WindowOpenedEvent`）
 
-- 极简扁平 JSON 解析（不引第三方库；嵌套字段整段跳过）
-- T0 = `Foreground` / `ShellWindowActivated`，同 hwnd 300ms 去重
-- 配对：`[t0−1500ms, t0+5000ms]` 内找同 PID 的 `ProcessStart`（A 级）、否则找任意应用级进程（B 级）、否则复用（C 级）
-- T1b/T1c：按 PID 归并窗口事件，`visible && !cloaked && topLevel` 才算首次可见
-- 输出 `launches-cpp.jsonl`（每条带 `missing` / `degraded`）与覆盖率报告
+UWP 应用的窗口属于 `ApplicationFrameHost.exe`，真实进程在它的子窗口里。agent 用
+`EnumChildWindows` + `GetWindowThreadProcessId` 找到子窗口 PID，优先取类名含 `CoreWindow` 的那个，
+作为 `appPid` 一并上报。fusion 侧再按 `hwnd → appPid` 建**全局映射**（因为 `appPid` 未必出现在前台那条事件上）。
 
-## 3. 代码规模
+实测：agent 侧触发 5 次跳转；fusion 用全量映射后，`计算器/设置` 这类动作从"归因不到"变成可归因，
+A 级从 3 条恢复到 4 条（11 个动作口径）。
 
-| 文件 | 行数 |
-|---|---|
-| `cpp/common.h` | 181 |
-| `cpp/agent/agent.cpp` | 205 |
-| `cpp/fusion/fusion.cpp` | 430 |
-| **合计** | **816 行 C++**（无第三方依赖，产物 `agent.exe` 216KB / `fusion.exe` 362KB） |
+### 3.2 PPID 归并（治 B 级误配）
 
-对照：C# 版的 `win-evt` 约 348 行 + `probe-report` 约 340 行 + 共享库 360 行，另需 .NET 11 运行时、NuGet 还原、MSBuild。
+旧逻辑是"时间窗里抓第一个应用级进程"，会把相邻动作的进程甚至后台更新器配进来。新逻辑按证据强度分层：
 
-## 4. 实测对照（同一场景、同一份 ETW 数据）
-
-两个 agent 同时在同一台机器上跑同一批 11 个应用的启动动作：
-
-| 指标 | C# 探针（`win-evt`） | C++ 简化版（`agent`） |
+| 判定 | 条件 | 归因权重 |
 |---|---|---|
-| 用户动作（T0 去重） | 14 | 14 |
-| A 级（ETW+agent 同 PID） | 5 | 5 |
-| B 级（窗口 pid 不同） | 5 | 5 |
-| C 级（复用/热启动） | 4 | 4 |
-| 进程创建总数 | 27 | 27 |
-| 窗口侧记录数 | 748 | 749 |
-| 首次可见耗时 P50 | —（未输出该指标） | **212 ms**（t1c−t1a） |
-| 首次可见耗时 P95 | — | **622 ms** |
+| A | 进程 PID == 归因 PID（含 UWP 跳转后的 `appPid`） | 1.0 |
+| B1 | 进程的 `ppid` == 窗口所属 PID（是它拉起的） | 0.8 |
+| B2 | 进程的父进程 exe ∈ {explorer, cmd, powershell, StartMenuExperienceHost, …} | 0.55 |
+| C | 无进程事件（复用/热启动） | 0.4 |
 
-**两套实现在归因结果上逐项一致**，说明「砍 UIA 不影响 A/B/C 判定」这一判断成立。
-完整样本见 [`阶段0-实测-C++简化版.md`](./阶段0-实测-C++简化版.md)。
+同时加了一条有效性校验：**若 `t1c < t1a`（窗口在进程创建前就可见），说明这条窗口不是该进程的，直接作废 t1c**，避免出现负的"启动耗时"。
 
-## 5. 两个必须注意的口径问题
+### 3.3 T0 折中：`GetLastInputInfo`（不装输入钩子）
 
-### 5.1 `t1c − t0` 可能为负，不能当启动耗时
+前台事件来临时调用 `GetLastInputInfo()` 取"最后一次用户输入"的 tick，换算成 QPC 作为 T0；
+若距上次输入超过 2 秒则退回前台事件时刻。全程不读按键内容，不触碰键盘钩子。
 
-本实现的 T0 取的是**前台切换事件**，而窗口往往在前台切换之前就已经显示。实测里出现 `t1c−t0 = −1226ms` 这种值，物理上不是"启动耗时"，而是"T0 定义与窗口出现顺序不一致"。
+**实测发现（重要）**：自动化脚本拉起应用时，**只有 1/11 个动作能用上 `lastInput`**，其余都退回了 `foreground`。
+原因很直接——脚本调 `Start-Process` 时没有真实用户输入，`GetLastInputInfo` 返回的是几分钟前的值。
 
-**真正的启动耗时应该看 `t1c − t1a`（进程创建 → 首次可见）**：实测 P50 212ms / P95 622ms，与 T0 定义无关，可跨样本比较。
+**结论**：`GetLastInputInfo` 只在**真实用户点击**的场景有效；用它做 T0 的前提是能区分"人点的"和"程序拉的"。
+对自动化回归/压测场景，T0 必须回退，否则会把"几分钟前的一次鼠标移动"当成 T0，产生荒谬的耗时。
 
-如果要测"从用户点击到界面出现"，必须把 T0 换成真正的输入时刻（`WH_MOUSE_LL` / Raw Input），这是本 demo **尚未包含**的一项，且在文档里被标为"近似可观测"。
+### 3.4 消费端：ETW 自报闭环（已验证，走 ETL）
 
-### 5.2 B 级仍然会误配
+agent 用 `TraceLoggingWrite` 把每条窗口事件写进 `AiProgram.AppObs.Agent` provider；
+`collector` 用 TDH 解码。两条路径的一致性实测：
 
-时间窗归因的固有缺陷，在简化版里依然存在：实测把 `msedge.exe`、`notepad.exe` 配到了并非它们创建的窗口上（因为恰好落在 5 秒窗口内）。**B 级必须靠 PPID 链或窗口归属证据收敛，不能只看时间窗**——这条结论与 C# 版的实测一致（见 `阶段0-可行性探针.md` §5.1 的误配例子）。
+| 指标 | 值 |
+|---|---|
+| agent 直写 JSONL | 408 条 |
+| collector 解码 ETW（ETL 回放） | 408 条窗口事件（另有 2 条会话头被跳过） |
+| 按 `(kind, pid, hwnd)` 逐条比对 | **408 / 408 全部匹配** |
 
-## 6. degraded 契约
+这说明**"agent 打 ETW、服务侧 TDH 消费"这条路是通的**，不需要命名管道。
 
-每条 launch 记录都显式带：
+## 4. 实测结果（最新一轮，11 个动作）
 
-```json
-"missing": ["t1e", "t1f"],
-"degraded": ["uia:disabled", "t1e:unobserved", "t1f:heuristic"]
-```
+| 指标 | 值 |
+|---|---|
+| 用户动作（T0 去重） | 11 |
+| A 级 | 4 |
+| B1 级 | 1 |
+| B2 级 | 0 |
+| C 级（复用/热启动） | 6 |
+| T0 取自 `lastInput` | 1 / 11 |
+| t1c−t0 P50 / P95 | 8.5 ms / 846.8 ms |
+| **t1c−t1a P50 / P95** | **123.0 ms / 392.8 ms** |
+| 平均 confidence | 0.60（A 级行 0.80） |
 
-`fusion` 在报告里也把这三个标记写在摘要行，避免下游把"首次可见"误读成"界面可用"。
+C 级偏高的原因：这轮用脚本拉起 `设置/资源管理器` 触发了复用分支，本来就该判 C。完整样本见
+[`阶段0-实测-C++简化版.md`](./阶段0-实测-C++简化版.md)。
 
-## 7. 未验证项
+## 5. 同时修掉的一个真实缺陷：C# 计数器错位
+
+对照 SDK 头文件后确认，`EVENT_TRACE_PROPERTIES` 比我们原先手写的版本多 5 个字段
+（`MaximumFileSize / LogFileMode / FlushTimer / EnableFlags / AgeLimit`）。少写它们导致
+`FreeBuffers / EventsLost` 全部读错位（曾出现 `freeBuffers = 138412288` 这种值）。
+
+修正后同一台机器实测：`buffersWritten = 20`、`freeBuffers = 1024`、`eventsLost = 0`——数字回到合理区间。
+这条修正对 C# 探针（`etw-proc`）直接生效。
+
+## 6. 未完成 / 未验证
 
 | 项 | 状态 |
 |---|---|
-| TraceLogging 自报的**消费端** | 已实现 `--tl`，但未写消费者；`logman query providers` 未在非提权上下文列出该 provider。生产上应由服务侧 ETW 会话直接订阅 |
-| UWP 宿主跳转（`EnumChildWindows` + `GetWindowThreadProcessId`） | 方案已定，未实现 |
-| 扩展回 T1e/T1f | 接口位置已留（agent 只发原始元组，判定在 fusion），但需重新引入 UIA 或应用埋点 |
-| 多会话 / RDP / 锁屏 | 未测（与 C# 版一致） |
+| **实时**消费（`OpenTrace` + `PROCESS_TRACE_MODE_REAL_TIME`） | 会话建立成功、`EnableTraceEx2` 返回 0，但**收不到事件**；ETL 回放路径已验证可用。实时路径仍需排查（怀疑会话句柄生命周期或实时缓冲刷送） |
+| 用 ETL 闭环数据出完整覆盖率报告 | 未做：ETL 那轮没有同时抓 `Kernel-Process`，两侧时间窗对不上，强行配对无意义 |
+| 真实用户点击场景下的 `lastInput` 命中率 | 未测：本轮全是脚本拉起，只有 1/11 命中 |
+| 多会话 / RDP / 锁屏 | 未测 |
 
-## 8. 结论
+## 7. 结论
 
-- **纯 C++ 可以做**，agent + fusion 合计 816 行，零第三方依赖，产物不到 600KB。
-- **砍 UIA 不影响归因**：A/B/C 三级与 C# 版逐项一致（14 动作 = 5A/5B/4C）。
-- **代价集中在终点口径**：只能给 `t1c`（首次可见），`t1e/t1f` 必须标 `degraded`；`confidence` 上限 0.8。
-- **最有价值的指标是 `t1c − t1a`**，不是 `t1c − t0`。
+1. **纯 C++ 够用**：约 1150 行、零依赖，归因与首次可见耗时都能做出来。
+2. **UWP 跳转和 PPID 归并确实提升归因**，且都不需要 UIA。
+3. **ETW 自报闭环成立**（408/408 逐条一致），命名管道可以不做。
+4. **`GetLastInputInfo` 有明确适用边界**：只对真实点击有效，自动化场景必须回退。
+5. **实时消费仍未打通**，目前可用的是 ETL 回放；这是下一步要修的最后一个洞。

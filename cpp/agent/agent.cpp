@@ -93,6 +93,54 @@ double PingWindow(HWND hwnd) {
     return g_clock.ms(g_clock.now() - t0);
 }
 
+// UWP/WinUI 的三方窗口：真正的应用进程在 ApplicationFrameHost 的子窗口里。
+// 这一步替代了 UIA 的 WindowOpenedEvent，纯 Win32。
+struct ChildProbe {
+    DWORD pid = 0;
+    std::wstring cls;
+};
+
+BOOL CALLBACK EnumChildProc(HWND child, LPARAM param) {
+    auto* out = reinterpret_cast<std::vector<ChildProbe>*>(param);
+    ChildProbe p;
+    GetWindowThreadProcessId(child, &p.pid);
+    p.cls = ClassNameOf(child);
+    out->push_back(std::move(p));
+    return TRUE;
+}
+
+DWORD ResolveUwpAppPid(HWND frameWindow, DWORD hostPid) {
+    std::vector<ChildProbe> kids;
+    EnumChildWindows(frameWindow, EnumChildProc, reinterpret_cast<LPARAM>(&kids));
+    // 优先 CoreWindow（UWP 内容宿主），否则任取一个不同 PID 的子窗口
+    for (const auto& k : kids) {
+        if (k.pid != 0 && k.pid != hostPid && k.cls.find(L"CoreWindow") != std::wstring::npos) return k.pid;
+    }
+    for (const auto& k : kids) {
+        if (k.pid != 0 && k.pid != hostPid) return k.pid;
+    }
+    return 0;
+}
+
+// T0 折中方案：不装输入钩子，用「最后一次输入」的时间戳做区间估计。
+// 精度受 GetTickCount 约 15.6ms 量化限制，但不能得到按键内容，安全评审风险最低。
+struct LastInput {
+    int64_t t0Qpc = -1;
+    int64_t ageMs = -1;
+};
+
+LastInput QueryLastInput(const Clock& clock) {
+    LastInput r;
+    LASTINPUTINFO lii{};
+    lii.cbSize = sizeof(lii);
+    if (!GetLastInputInfo(&lii)) return r;
+    const DWORD now = GetTickCount();
+    const DWORD age = now - lii.dwTime;   // 32 位回绕语义与系统一致
+    r.ageMs = static_cast<int64_t>(age);
+    r.t0Qpc = clock.now() - static_cast<int64_t>(age) * clock.freq() / 1000;
+    return r;
+}
+
 void Emit(const std::string& kind, HWND hwnd, DWORD tid, const char* via) {
     const int64_t qpc = g_clock.now();
     DWORD pid = 0;
@@ -112,6 +160,16 @@ void Emit(const std::string& kind, HWND hwnd, DWORD tid, const char* via) {
     _snprintf_s(hwndText, sizeof(hwndText), _TRUNCATE, "0x%llX", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd)));
     o.str("hwnd", hwndText);
 
+    // UWP：窗口 PID 是 ApplicationFrameHost，真正的应用进程在子窗口里
+    DWORD appPid = 0;
+    if (cls == "ApplicationFrameWindow" || cls == "Windows.UI.Core.CoreWindow") {
+        appPid = ResolveUwpAppPid(hwnd, pid);
+    }
+    if (appPid != 0 && appPid != pid) {
+        o.num("hostPid", static_cast<int64_t>(pid));
+        o.num("appPid", static_cast<int64_t>(appPid));
+    }
+
     const bool isForeground = kind == "Foreground";
     if (isForeground) {
         DWORD activePid = 0;
@@ -120,6 +178,13 @@ void Emit(const std::string& kind, HWND hwnd, DWORD tid, const char* via) {
         o.real("respondMs", PingWindow(hwnd));
         // QS_* 位：有未处理输入说明队列还忙，可交互判据要打折扣
         o.boolean("queueBusy", (guiFlags & (QS_KEY | QS_MOUSEBUTTON | QS_MOUSEMOVE | QS_PAINT | QS_SENDMESSAGE)) != 0);
+
+        // T0 折中：最后一次输入的时刻（不含按键内容），供 fusion 做区间估计
+        const LastInput li = QueryLastInput(g_clock);
+        if (li.t0Qpc > 0) {
+            o.num("inputAgeMs", li.ageMs);
+            o.num("t0InputQpc", li.t0Qpc);
+        }
     }
 
     const std::string line = o.done();

@@ -94,6 +94,11 @@ public static class Native
         public uint Flags;
     }
 
+    /// <summary>
+    /// 与 SDK 的 EVENT_TRACE_PROPERTIES 严格一致。
+    /// 注意：MaximumFileSize / LogFileMode / FlushTimer / EnableFlags / AgeLimit 五个字段不能省，
+    /// 少了它们会让后续的 NumberOfBuffers/FreeBuffers/EventsLost 全部错位（曾经的计数器读垃圾值就是此因）。
+    /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct EventTraceProperties
     {
@@ -101,6 +106,11 @@ public static class Native
         public uint BufferSize;
         public uint MinimumBuffers;
         public uint MaximumBuffers;
+        public uint MaximumFileSize;
+        public uint LogFileMode;
+        public uint FlushTimer;
+        public uint EnableFlags;
+        public int AgeLimit;
         public uint NumberOfBuffers;
         public uint FreeBuffers;
         public uint EventsLost;

@@ -35,6 +35,12 @@ public:
 
     double ms(int64_t deltaTicks) const { return static_cast<double>(deltaTicks) * 1000.0 / static_cast<double>(freq_); }
 
+    // 事件自带的 FILETIME(1601 起 100ns) -> QPC，用于跨进程对齐
+    int64_t fromFileTime(uint64_t ft100ns) const {
+        const int64_t delta100 = static_cast<int64_t>(ft100ns) - static_cast<int64_t>(anchorUtc100ns_);
+        return anchorQpc_ + static_cast<int64_t>(static_cast<double>(delta100) / 1e7 * static_cast<double>(freq_));
+    }
+
     // QPC -> ISO8601 UTC（毫秒精度足够，时间值本身用 QPC 比较）
     std::string toIso(int64_t qpc) const {
         const double deltaSec = static_cast<double>(qpc - anchorQpc_) / static_cast<double>(freq_);

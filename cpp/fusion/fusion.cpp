@@ -1,10 +1,12 @@
 // AppObs 简化实现 —— 融合器（纯 C++）
 //
-// 输入：etw-proc 的 JSONL（进程事实） + agent 的 JSONL（窗口/前台事实）
+// 输入：etw-proc / collector 的进程事实 + agent 的窗口事实
 // 输出：launch 记录（只到 t1c 首次可见） + 覆盖率报告
 //
-// 刻意接受的简化：不做 t1e（内容稳定）与 t1f（可交互）的正式判定，
-// 只保留 GetGUIThreadInfo/SendMessageTimeout 的近似值，并在每条记录里标 degraded。
+// 本版三处增强（对应「低代价三项」）：
+//   1. UWP 宿主跳转：agent 给出 appPid 时，用它代替 ApplicationFrameHost 的 PID 做归因
+//   2. PPID 归并：B 级不再「时间窗里抓第一个」，而是按 父PID / 父进程名 收敛
+//   3. T0 折中：用 GetLastInputInfo 的最后输入时刻做区间估计（不装输入钩子）
 #include "common.h"
 
 #include <algorithm>
@@ -21,8 +23,6 @@ using namespace appobs;
 namespace {
 
 // ---------------------------------------------------------------- 极简扁平 JSON 读取
-// 只处理我们自己的输出格式：一层对象、值是字符串/数字/布尔/null。
-// 遇到嵌套（比如 RawEvent 的 payload 对象）整段跳过。
 class FlatJson {
 public:
     static bool parse(std::string_view line, FlatJson& out) {
@@ -68,21 +68,9 @@ public:
         auto it = kv_.find(std::string(key));
         return it == kv_.end() ? nullptr : &it->second;
     }
-
-    std::string str(std::string_view key) const {
-        const std::string* v = get(key);
-        return v ? *v : std::string();
-    }
-
-    int64_t num(std::string_view key) const {
-        const std::string* v = get(key);
-        return v ? _strtoi64(v->c_str(), nullptr, 10) : 0;
-    }
-
-    bool boolean(std::string_view key) const {
-        const std::string* v = get(key);
-        return v && *v == "true";
-    }
+    std::string str(std::string_view key) const { const auto* v = get(key); return v ? *v : std::string(); }
+    int64_t num(std::string_view key) const { const auto* v = get(key); return v ? _strtoi64(v->c_str(), nullptr, 10) : 0; }
+    bool boolean(std::string_view key) const { const auto* v = get(key); return v && (*v == "true" || *v == "1"); }
 
 private:
     static bool readString(std::string_view line, size_t& i, std::string& out) {
@@ -100,18 +88,6 @@ private:
                     case 'n': out += '\n'; break;
                     case 'r': out += '\r'; break;
                     case 't': out += '\t'; break;
-                    case 'b': out += '\b'; break;
-                    case 'f': out += '\f'; break;
-                    case 'u': {
-                        if (i + 4 <= line.size()) {
-                            const std::string hex(line.substr(i, 4));
-                            const unsigned cp = static_cast<unsigned>(strtoul(hex.c_str(), nullptr, 16));
-                            i += 4;
-                            // 本项目只输出 UTF-8 原字符，极少走到这里；做最简处理
-                            if (cp < 0x80) out += static_cast<char>(cp);
-                        }
-                        break;
-                    }
                     default: out += e; break;
                 }
             } else if (c == '"') {
@@ -153,25 +129,22 @@ private:
 struct ProcStart {
     int64_t qpc = 0;
     uint32_t pid = 0, ppid = 0;
-    std::string exe, imagePath, packageFullName;
-    std::string handleProbe;
+    std::string exe, imagePath, packageFullName, handleProbe;
 };
 
 struct WindowEvent {
     int64_t qpc = 0;
     std::string kind, hwnd, cls, titleMasked;
-    uint32_t pid = 0;
+    uint32_t pid = 0, hostPid = 0, appPid = 0;
     bool visible = false, cloaked = false, topLevel = false, queueBusy = false;
-    int64_t guiFlags = 0;
+    int64_t inputAgeMs = -1, t0InputQpc = -1;
     double respondMs = -1.0;
 };
 
-struct Constraints {
-    int64_t freq = 10'000'000;
-    int64_t t0LookbackMs = 1500;
-    int64_t launchWindowMs = 5000;
-    int64_t dedupeMs = 300;
-};
+int64_t g_qpcFreq = 10'000'000;
+
+int64_t MsToTicks(int64_t ms) { return ms * g_qpcFreq / 1000; }
+double TicksToMs(int64_t ticks) { return static_cast<double>(ticks) * 1000.0 / static_cast<double>(g_qpcFreq); }
 
 const std::set<std::string>& InfraExes() {
     static const std::set<std::string> s = {
@@ -182,30 +155,32 @@ const std::set<std::string>& InfraExes() {
         "backgroundTaskHost.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe",
         "TextInputHost.exe", "ApplicationFrameHost.exe", "SystemSettings.exe", "LockApp.exe",
         "MoUsoCoreWorker.exe", "SecurityHealthSystray.exe", "msedgeupdate.exe", "MicrosoftEdgeUpdate.exe",
-        "etw-proc.exe", "win-evt.exe", "probe-report.exe", "ident.exe", "agent.exe",
+        "etw-proc.exe", "win-evt.exe", "probe-report.exe", "ident.exe", "agent.exe", "collector.exe",
     };
+    return s;
+}
+
+std::string Lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
     return s;
 }
 
 bool IsInfra(const std::string& exe) {
     if (exe.empty()) return true;
-    std::string lower = exe;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return static_cast<char>(tolower(ch)); });
-    for (const auto& e : InfraExes()) {
-        std::string le = e;
-        std::transform(le.begin(), le.end(), le.begin(), [](unsigned char ch) { return static_cast<char>(tolower(ch)); });
-        if (le == lower) return true;
-    }
+    const std::string lower = Lower(exe);
+    for (const auto& e : InfraExes()) if (Lower(e) == lower) return true;
     return false;
 }
 
-int64_t MsToTicks(int64_t ms, int64_t freq) { return ms * freq / 1000; }
-
-int64_t g_qpcFreq = 10'000'000;
-
-double TicksToMs(int64_t ticks) { return static_cast<double>(ticks) * 1000.0 / static_cast<double>(g_qpcFreq); }
-
-std::string P(const std::string& s) { return s.empty() ? "-" : s; }
+// 用户动作的常见发起者：由它拉起进程时，归因置信度介于 A 与纯时间窗之间
+bool IsUserLauncher(const std::string& exe) {
+    static const std::set<std::string> s = {
+        "explorer.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe",
+        "startmenuexperiencehost.exe", "shellexperiencehost.exe", "applicationframehost.exe",
+        "searchapp.exe", "searchhost.exe", "taskmgr.exe",
+    };
+    return s.count(Lower(exe)) > 0;
+}
 
 double Percentile(std::vector<double> v, double p) {
     if (v.empty()) return 0.0;
@@ -217,6 +192,24 @@ double Percentile(std::vector<double> v, double p) {
     return v[lo] * (1.0 - frac) + v[hi] * frac;
 }
 
+struct Action {
+    int64_t evQpc = 0;      // 窗口事件的 QPC（去重用）
+    int64_t t0 = 0;         // 采用的 T0（可能是最后一次输入时刻）
+    std::string t0Source;   // lastInput | foreground
+    std::string hwnd, cls;
+    uint32_t windowPid = 0; // 窗口所属 PID（UWP 时是 ApplicationFrameHost）
+    uint32_t effPid = 0;    // 归因用的 PID（UWP 时是真实应用进程）
+};
+
+struct Launch {
+    int64_t t0 = 0, t1a = -1, t1b = -1, t1c = -1;
+    uint32_t pid = 0;
+    std::string verdict, t0Source, app, cls, launchKind;
+    double confidence = 0.0;
+    bool queueBusy = false;
+    double respondMs = -1.0;
+};
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -225,6 +218,7 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring agentPath = L"out\\agent-cpp.jsonl";
     std::wstring outJsonl = L"out\\launches-cpp.jsonl";
     std::wstring outMd = L"out\\coverage-cpp.md";
+    std::wstring title = L"C++ 简化实现（无 UIA）";
 
     for (int i = 1; i < argc; ++i) {
         const std::wstring a = argv[i];
@@ -232,17 +226,20 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--agent") { if (++i < argc) agentPath = argv[i]; }
         else if (a == L"-o") { if (++i < argc) outJsonl = argv[i]; }
         else if (a == L"--md") { if (++i < argc) outMd = argv[i]; }
+        else if (a == L"--title") { if (++i < argc) title = argv[i]; }
         else if (a == L"-h" || a == L"--help") {
-            wprintf(L"fusion (C++ 简化实现)\n\n  --etw <路径>    etw-proc.jsonl\n  --agent <路径>  agent-cpp.jsonl\n  -o <路径>       launch 记录输出\n  --md <路径>     覆盖率报告输出\n");
+            printf("fusion (C++ 简化实现)\n\n  --etw <路径>   进程事实 JSONL\n  --agent <路径> 窗口事实 JSONL\n  -o <路径>      launch 记录输出\n  --md <路径>    覆盖率报告输出\n");
             return 0;
         }
     }
+
+    { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); g_qpcFreq = f.QuadPart; }
 
     // ---- 读进程事实 ----
     std::vector<ProcStart> starts;
     {
         std::ifstream in(etwPath);
-        if (!in) { fwprintf(stderr, L"读不到 %s\n", etwPath.c_str()); return 1; }
+        if (!in) { printf("读不到 %s\n", ToUtf8(etwPath).c_str()); return 1; }
         std::string line;
         while (std::getline(in, line)) {
             if (line.find("\"kind\":\"ProcessStart\"") == std::string::npos) continue;
@@ -261,11 +258,15 @@ int wmain(int argc, wchar_t** argv) {
         std::sort(starts.begin(), starts.end(), [](const ProcStart& a, const ProcStart& b) { return a.qpc < b.qpc; });
     }
 
+    // pid -> exe（用于判断「谁拉起了它」）
+    std::map<uint32_t, std::string> exeOfPid;
+    for (const auto& s : starts) exeOfPid[s.pid] = s.exe;
+
     // ---- 读窗口事实 ----
     std::vector<WindowEvent> events;
     {
         std::ifstream in(agentPath);
-        if (!in) { fwprintf(stderr, L"读不到 %s\n", agentPath.c_str()); return 1; }
+        if (!in) { printf("读不到 %s\n", ToUtf8(agentPath).c_str()); return 1; }
         std::string line;
         while (std::getline(in, line)) {
             FlatJson j;
@@ -277,98 +278,122 @@ int wmain(int argc, wchar_t** argv) {
             e.cls = j.str("class");
             e.titleMasked = j.str("titleMasked");
             e.pid = static_cast<uint32_t>(j.num("pid"));
+            e.hostPid = static_cast<uint32_t>(j.num("hostPid"));
+            e.appPid = static_cast<uint32_t>(j.num("appPid"));
             e.visible = j.boolean("visible");
             e.cloaked = j.boolean("cloaked");
             e.topLevel = j.boolean("topLevel");
             e.queueBusy = j.boolean("queueBusy");
-            e.guiFlags = j.num("guiFlags");
-            const std::string* r = j.get("respondMs");
-            e.respondMs = r ? atof(r->c_str()) : -1.0;
+            if (const auto* v = j.get("inputAgeMs")) e.inputAgeMs = _strtoi64(v->c_str(), nullptr, 10);
+            if (const auto* v = j.get("t0InputQpc")) e.t0InputQpc = _strtoi64(v->c_str(), nullptr, 10);
+            if (const auto* v = j.get("respondMs")) e.respondMs = atof(v->c_str());
             events.push_back(std::move(e));
         }
         std::sort(events.begin(), events.end(), [](const WindowEvent& a, const WindowEvent& b) { return a.qpc < b.qpc; });
     }
 
-    { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); g_qpcFreq = f.QuadPart; }
-    Constraints c;
+    // UWP 跳转：窗口 PID 是 ApplicationFrameHost，但 appPid 可能出现在该 hwnd 的任意事件上，
+    // 因此按 hwnd 建全局映射，而不是只看前台那一条。
+    std::map<std::string, uint32_t> appPidOfHwnd;
+    for (const auto& e : events) {
+        if (e.appPid != 0 && e.appPid != e.pid) appPidOfHwnd[e.hwnd] = e.appPid;
+    }
 
-    // ---- T0：前台切换 + Shell 激活，同 hwnd 去重 ----
-    struct Action { int64_t qpc; std::string hwnd, cls; uint32_t pid; };
+    const int64_t lookback = MsToTicks(1500);
+    const int64_t window = MsToTicks(5000);
+    const int64_t dedupe = MsToTicks(300);
+
+    // ---- T0：前台切换 + Shell 激活 ----
     std::vector<Action> actions;
     for (const auto& e : events) {
         if (e.kind != "Foreground" && e.kind != "ShellWindowActivated" && e.kind != "ShellRudeAppActivated") continue;
         if (!actions.empty()) {
             const auto& last = actions.back();
-            if (last.hwnd == e.hwnd && (e.qpc - last.qpc) < MsToTicks(c.dedupeMs, c.freq)) continue;
+            if (last.hwnd == e.hwnd && (e.qpc - last.evQpc) < dedupe) continue;
         }
-        actions.push_back({e.qpc, e.hwnd, e.cls, e.pid});
+        Action a;
+        a.evQpc = e.qpc;
+        a.hwnd = e.hwnd;
+        a.cls = e.cls;
+        a.windowPid = e.pid;
+        a.effPid = e.pid;
+        if (e.appPid != 0 && e.appPid != e.pid) a.effPid = e.appPid;          // 前台事件自带
+        else if (auto it = appPidOfHwnd.find(e.hwnd); it != appPidOfHwnd.end()) a.effPid = it->second;  // 同 hwnd 其他事件
+        // T0 折中：最后一次输入在 2 秒内，就用它；否则退回前台事件时刻
+        if (e.t0InputQpc > 0 && e.inputAgeMs >= 0 && e.inputAgeMs <= 2000) {
+            a.t0 = e.t0InputQpc;
+            a.t0Source = "lastInput";
+        } else {
+            a.t0 = e.qpc;
+            a.t0Source = "foreground";
+        }
+        actions.push_back(std::move(a));
     }
 
-    const int64_t lookback = MsToTicks(c.t0LookbackMs, c.freq);
-    const int64_t window = MsToTicks(c.launchWindowMs, c.freq);
-
-    struct Launch {
-        int64_t t0 = 0, t1a = -1, t1b = -1, t1c = -1;
-        uint32_t pid = 0;
-        std::string verdict, exe, display, hwnd, cls, launchKind;
-        double confidence = 0.0;
-        bool queueBusy = false;
-        double respondMs = -1.0;
-    };
+    // ---- 归因 ----
     std::vector<Launch> launches;
-
     for (const auto& a : actions) {
         Launch L;
-        L.t0 = a.qpc;
-        L.pid = a.pid;
-        L.hwnd = a.hwnd;
+        L.t0 = a.t0;
+        L.t0Source = a.t0Source;
+        L.pid = a.effPid;
         L.cls = a.cls;
-        L.confidence = 0.35;  // 有 T0 就拿这 0.35
+        L.confidence = 0.35;  // 有 T0
 
-        const ProcStart* samePid = nullptr;
-        const ProcStart* anyApp = nullptr;
+        const ProcStart* samePid = nullptr;   // A：窗口 PID 直接命中
+        const ProcStart* childOfWin = nullptr; // B1：由窗口所属进程拉起
+        const ProcStart* byLauncher = nullptr; // B2：由已知用户发起者拉起
         for (const auto& s : starts) {
-            if (s.qpc < a.qpc - lookback || s.qpc > a.qpc + window) continue;
-            if (!samePid && s.pid == a.pid) samePid = &s;
-            if (!anyApp && !IsInfra(s.exe)) anyApp = &s;
+            if (s.qpc < a.t0 - lookback || s.qpc > a.t0 + window) continue;
+            if (!samePid && s.pid == a.effPid) samePid = &s;
+            if (!childOfWin && a.effPid != 0 && s.ppid == a.effPid && !IsInfra(s.exe)) childOfWin = &s;
+            if (!byLauncher && !IsInfra(s.exe)) {
+                auto it = exeOfPid.find(s.ppid);
+                if (it != exeOfPid.end() && IsUserLauncher(it->second)) byLauncher = &s;
+            }
         }
 
         double attr = 0.0;
+        const ProcStart* chosen = nullptr;
         if (samePid) {
             L.verdict = "A";
-            L.t1a = samePid->qpc;
-            L.exe = samePid->exe;
-            L.launchKind = "newInstance";
+            chosen = samePid;
             attr = 1.0;
-        } else if (anyApp) {
-            L.verdict = "B";
-            L.exe = anyApp->exe;
-            L.launchKind = "newInstance";
-            attr = 0.6;
+        } else if (childOfWin) {
+            L.verdict = "B1";
+            chosen = childOfWin;
+            attr = 0.8;
+        } else if (byLauncher) {
+            L.verdict = "B2";
+            chosen = byLauncher;
+            attr = 0.55;
         } else {
             L.verdict = "C";
-            L.launchKind = "reused";
             attr = 0.4;
+        }
+
+        if (chosen) {
+            L.app = chosen->exe;
+            L.t1a = chosen->qpc;
+            L.launchKind = "newInstance";
+        } else {
+            L.launchKind = "reused";
         }
         L.confidence += 0.25 * attr;
 
-        // 身份完整度（服务侧已用句柄取到路径/包身份）
-        double identity = 0.0;
-        if (samePid) {
-            if (!samePid->imagePath.empty() && !samePid->exe.empty()) identity = 1.0;
-            if (!samePid->packageFullName.empty()) identity = 1.0;
-        } else if (!L.exe.empty()) {
-            identity = 0.6;
+        // 身份完整度：有路径/包身份即满分
+        if (chosen) {
+            const bool hasPath = !chosen->imagePath.empty() && !chosen->exe.empty();
+            const bool hasPkg = !chosen->packageFullName.empty();
+            L.confidence += 0.2 * (hasPath || hasPkg ? 1.0 : 0.0);
         }
-        L.confidence += 0.2 * identity;
+        // 稳定判据（t1e/t1f）不提供，这 0.2 固定拿不到
 
-        // 稳定判据：本简化版明确不提供（UIA 已砍）→ 这 0.2 拿不到
-        L.confidence += 0.0;
-
-        // T1b/T1c：只看窗口侧，按 pid 归并
+        // T1b / T1c：按归因后的 PID 找窗口事件
         for (const auto& e : events) {
-            if (e.pid != L.pid) continue;
-            if (e.qpc < a.qpc - lookback || e.qpc > a.qpc + window) continue;
+            const uint32_t effPid = (e.appPid != 0 && e.appPid != e.pid) ? e.appPid : e.pid;
+            if (effPid != L.pid && e.pid != L.pid) continue;
+            if (e.qpc < a.t0 - lookback || e.qpc > a.t0 + window) continue;
             if (L.t1b < 0 && (e.kind == "ObjCreate" || e.kind == "ShellWindowCreated") && e.topLevel) L.t1b = e.qpc;
             if (L.t1c < 0 && e.visible && !e.cloaked && e.topLevel &&
                 (e.kind == "ObjShow" || e.kind == "Foreground" || e.kind == "ShellWindowActivated")) {
@@ -378,7 +403,10 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
 
-        L.display = L.exe;
+        if (L.t1a >= 0 && L.t1c >= 0 && L.t1c < L.t1a) {
+            // 窗口在进程创建之前就可见，说明这条不是该进程的窗口，不能拿来当启动耗时
+            L.t1c = -1;
+        }
         launches.push_back(std::move(L));
     }
 
@@ -393,23 +421,24 @@ int wmain(int argc, wchar_t** argv) {
         line += "\"launchId\":\"" + std::string(id) + "\"";
         line += ",\"pid\":" + std::to_string(L.pid);
         line += ",\"verdict\":\"" + L.verdict + "\"";
+        line += ",\"t0Source\":\"" + L.t0Source + "\"";
         line += ",\"launchKind\":\"" + L.launchKind + "\"";
-        line += ",\"app\":\"" + JsonEscape(L.display) + "\"";
+        line += ",\"app\":\"" + JsonEscape(L.app) + "\"";
         line += ",\"t0\":" + std::to_string(L.t0);
         line += ",\"t1a\":" + (L.t1a >= 0 ? std::to_string(L.t1a) : "null");
         line += ",\"t1b\":" + (L.t1b >= 0 ? std::to_string(L.t1b) : "null");
         line += ",\"t1c\":" + (L.t1c >= 0 ? std::to_string(L.t1c) : "null");
-        char dur[64];
-        _snprintf_s(dur, sizeof(dur), _TRUNCATE, "\"durVisibleMs\":%.1f", L.t1c >= 0 ? TicksToMs(L.t1c - L.t0) : -1.0);
-        line += "," + std::string(dur);
-        char conf[64];
-        _snprintf_s(conf, sizeof(conf), _TRUNCATE, "\"confidence\":%.2f", L.confidence);
-        line += "," + std::string(conf);
+        char buf[96];
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, ",\"durVisibleFromT0Ms\":%.1f", L.t1c >= 0 ? TicksToMs(L.t1c - L.t0) : -1.0);
+        line += buf;
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, ",\"durVisibleFromProcMs\":%.1f", (L.t1c >= 0 && L.t1a >= 0) ? TicksToMs(L.t1c - L.t1a) : -1.0);
+        line += buf;
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, ",\"confidence\":%.2f", L.confidence);
+        line += buf;
         line += ",\"queueBusy\":";
         line += L.queueBusy ? "true" : "false";
-        char resp[64];
-        _snprintf_s(resp, sizeof(resp), _TRUNCATE, "\"respondMs\":%.1f", L.respondMs);
-        line += "," + std::string(resp);
+        _snprintf_s(buf, sizeof(buf), _TRUNCATE, ",\"respondMs\":%.1f", L.respondMs);
+        line += buf;
         line += ",\"missing\":[\"t1e\",\"t1f\"],\"degraded\":[\"uia:disabled\",\"t1e:unobserved\",\"t1f:heuristic\"]";
         line += "}";
         out.write(line);
@@ -417,56 +446,60 @@ int wmain(int argc, wchar_t** argv) {
     out.close();
 
     // ---- 报告 ----
-    // t1c−t0 会受 T0 定义影响（前台事件可能晚于窗口出现，因此可能为负）；
-    // t1c−t1a（进程创建 → 首次可见）才是与 T0 无关、可跨样本比较的启动耗时。
-    std::vector<double> durFromT0, durFromProc;
+    std::vector<double> fromT0, fromProc;
     for (const auto& L : launches) {
-        if (L.t1c >= 0) durFromT0.push_back(TicksToMs(L.t1c - L.t0));
-        if (L.t1c >= 0 && L.t1a >= 0) durFromProc.push_back(TicksToMs(L.t1c - L.t1a));
+        if (L.t1c >= 0) fromT0.push_back(TicksToMs(L.t1c - L.t0));
+        if (L.t1c >= 0 && L.t1a >= 0) fromProc.push_back(TicksToMs(L.t1c - L.t1a));
     }
 
-    size_t a = 0, b = 0, cc = 0;
-    for (const auto& L : launches) { if (L.verdict == "A") ++a; else if (L.verdict == "B") ++b; else ++cc; }
+    size_t nA = 0, nB1 = 0, nB2 = 0, nC = 0, nInput = 0;
+    for (const auto& L : launches) {
+        if (L.verdict == "A") ++nA;
+        else if (L.verdict == "B1") ++nB1;
+        else if (L.verdict == "B2") ++nB2;
+        else ++nC;
+        if (L.t0Source == "lastInput") ++nInput;
+    }
     double confSum = 0.0;
     for (const auto& L : launches) confSum += L.confidence;
 
     std::ofstream md(outMd);
     const Clock reportClock;
-    md << "# 阶段 0 · 简化实现（C++ / 无 UIA）实测\n\n";
+    md << "# " << ToUtf8(title) << " · 实测\n\n";
     md << "> 生成时间：" << reportClock.toIso(reportClock.now()) << "\n\n";
     md << "## 1. 覆盖结论\n\n";
     md << "| 指标 | 值 |\n|---|---|\n";
     md << "| 用户动作（T0 去重） | " << launches.size() << " |\n";
-    md << "| A 级（ETW+agent 同 PID） | " << a << " |\n";
-    md << "| B 级（窗口 pid 不同） | " << b << " |\n";
-    md << "| C 级（复用，无进程事件） | " << cc << " |\n";
-    md << "| 进程创建总数 | " << starts.size() << " |\n";
-    md << "| t1c-t0 P50 / P95 (受 T0 定义影响，可能为负) | " << Percentile(durFromT0, 50) << " ms / " << Percentile(durFromT0, 95) << " ms |\n";
-    md << "| **t1c-t1a P50 / P95** (进程创建到首次可见) | **" << Percentile(durFromProc, 50) << " ms / " << Percentile(durFromProc, 95) << " ms** |\n";
+    md << "| A 级（窗口 PID 直接命中进程） | " << nA << " |\n";
+    md << "| B1 级（由窗口所属进程拉起，含 UWP 跳转后） | " << nB1 << " |\n";
+    md << "| B2 级（由 explorer/cmd 等已知发起者拉起） | " << nB2 << " |\n";
+    md << "| C 级（复用，无进程事件） | " << nC << " |\n";
+    md << "| T0 取自最后一次输入（GetLastInputInfo） | " << nInput << " / " << launches.size() << " |\n";
+    md << "| t1c−t0 P50 / P95 | " << Percentile(fromT0, 50) << " ms / " << Percentile(fromT0, 95) << " ms |\n";
+    md << "| **t1c−t1a P50 / P95** | **" << Percentile(fromProc, 50) << " ms / " << Percentile(fromProc, 95) << " ms** |\n";
     md << "| 平均 confidence | " << (launches.empty() ? 0.0 : confSum / launches.size()) << " |\n";
-    md << "| 明确 degraded | `uia:disabled` `t1e:unobserved` `t1f:heuristic` |\n\n";
+    md << "| degraded | `uia:disabled` `t1e:unobserved` `t1f:heuristic` |\n\n";
 
-    md << "## 2. 时间线（t0 → t1a → t1b → t1c）\n\n";
-    md << "| # | 应用 | 结论 | t1a−t0 | t1b−t0 | t1c−t0 | t1c−t1a | 队列忙 | 响应 | confidence |\n";
-    md << "|---|---|---|---|---|---|---|---|---|---|\n";
+    md << "## 2. 时间线\n\n";
+    md << "| # | 应用 | 结论 | T0 来源 | t1a−t0 | t1b−t0 | t1c−t0 | t1c−t1a | confidence |\n";
+    md << "|---|---|---|---|---|---|---|---|---|\n";
     idx = 0;
     for (const auto& L : launches) {
         ++idx;
-        auto delta = [&](int64_t t) {
+        auto d = [&](int64_t t) {
             if (t < 0) return std::string("-");
-            char buf[32];
-            _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.0f", TicksToMs(t - L.t0));
-            return std::string(buf);
+            char b[32];
+            _snprintf_s(b, sizeof(b), _TRUNCATE, "%.0f", TicksToMs(t - L.t0));
+            return std::string(b);
         };
-        auto delta2 = [&](int64_t ticks) {
-            char buf[32];
-            _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.0f", TicksToMs(ticks));
-            return std::string(buf);
+        auto d2 = [&](int64_t ticks) {
+            char b[32];
+            _snprintf_s(b, sizeof(b), _TRUNCATE, "%.0f", TicksToMs(ticks));
+            return std::string(b);
         };
-        md << "| " << idx << " | " << P(L.display) << " | " << L.verdict << " | " << delta(L.t1a) << " | "
-           << delta(L.t1b) << " | " << delta(L.t1c) << " | " << (L.t1a >= 0 && L.t1c >= 0 ? delta2(L.t1c - L.t1a) : std::string("-")) << " | " << (L.queueBusy ? "是" : "否") << " | "
-           << (L.respondMs >= 0 ? std::to_string(static_cast<int>(L.respondMs)) + "ms" : "-") << " | "
-           << L.confidence << " |\n";
+        md << "| " << idx << " | " << (L.app.empty() ? "-" : L.app) << " | " << L.verdict << " | " << L.t0Source
+           << " | " << d(L.t1a) << " | " << d(L.t1b) << " | " << d(L.t1c) << " | "
+           << ((L.t1a >= 0 && L.t1c >= 0) ? d2(L.t1c - L.t1a) : std::string("-")) << " | " << L.confidence << " |\n";
     }
     md.close();
 

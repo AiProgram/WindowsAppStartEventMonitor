@@ -36,6 +36,7 @@ $commonArgs = "/nologo /std:c++20 /EHsc /W4 /O2 /utf-8 /DUNICODE /D_UNICODE /I`"
 $targets = @(
     @{ name = "agent";  src = "cpp\agent\agent.cpp";  libs = "user32.lib dwmapi.lib advapi32.lib shell32.lib" },
     @{ name = "fusion"; src = "cpp\fusion\fusion.cpp"; libs = "user32.lib" }
+    @{ name = "collector"; src = "cpp\collector\collector.cpp"; libs = "advapi32.lib tdh.lib" }
 )
 
 $cmdLines = @("call `"$vcvars`" >nul")
