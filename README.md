@@ -19,6 +19,7 @@
 | [docs/阶段0-简化实现-C++无UIA.md](./docs/阶段0-简化实现-C++无UIA.md) | **简化实现（纯 C++ / 无 UIA）**：砍掉 UIA 后的数据契约、816 行实现、与 C# 版的逐项对照、`t1c−t1a` 口径 | 设计 + 实测 |
 | [docs/阶段0-实测-C++简化版.md](./docs/阶段0-实测-C++简化版.md) | C++ 简化版的覆盖率与时间线样本 | 实测报告 |
 | [docs/阶段0-实测-对照CSharp.md](./docs/阶段0-实测-对照CSharp.md) | 同一场景下 C# 探针的对照样本 | 实测报告 |
+| [docs/阶段0-实测-真人点击.md](./docs/阶段0-实测-真人点击.md) | 真人点击的 T0 验证样本（12 次点击、inputAge 0–16ms、3 次伴随新窗口） | 实测报告 |
 
 ## 核心结论（摘要）
 
@@ -86,6 +87,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo-simplified.ps1 -Duration
 
 # B 路线的 ETW 自报闭环验证（logman 建会话 → agent 自报 → TDH 解码 ETL）
 powershell -ExecutionPolicy Bypass -File .\scripts\demo-etl-loop.ps1 -DurationSeconds 28
+
+# 真人点击验证（区分「人点的」与「程序拉的」T0）
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-human.ps1 -DurationSeconds 60
 ```
 
 **简化版放弃了什么**：只测到 `t1c` 首次可见，`t1e`（内容稳定）/`t1f`（可交互）标记为 `degraded`；`confidence` 上限 0.8。**保留了什么**：A/B/C 归因、T1a/T1b/T1c、进程树扇出。详见 [docs/阶段0-简化实现-C++无UIA.md](./docs/阶段0-简化实现-C++无UIA.md)。

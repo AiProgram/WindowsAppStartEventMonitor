@@ -319,9 +319,25 @@ int wmain(int argc, wchar_t** argv) {
         a.effPid = e.pid;
         if (e.appPid != 0 && e.appPid != e.pid) a.effPid = e.appPid;          // 前台事件自带
         else if (auto it = appPidOfHwnd.find(e.hwnd); it != appPidOfHwnd.end()) a.effPid = it->second;  // 同 hwnd 其他事件
-        // T0 折中：最后一次输入在 2 秒内，就用它；否则退回前台事件时刻
-        if (e.t0InputQpc > 0 && e.inputAgeMs >= 0 && e.inputAgeMs <= 2000) {
-            a.t0 = e.t0InputQpc;
+        // T0 判据：只有「人点的」才用最后输入时刻。
+        // 两个条件同时成立才算：① 最后一次输入在 300ms 内；② 该窗口确实是新出现的。
+        // 否则判定为「程序拉的」，回退到前台事件时刻 —— 脚本用 Start-Process 拉起时属于后者。
+        // 判据②：该动作对应的进程（含 UWP 跳转后的 appPid）在输入之后出现了新窗口。
+        // 不能只比前台那个 hwnd —— UWP 的新窗口是 ApplicationFrameHost 用另一个 hwnd 开的。
+        bool humanDriven = false;
+        if (e.t0InputQpc > 0 && e.inputAgeMs >= 0 && e.inputAgeMs <= 300) {
+            for (const auto& w : events) {
+                if (w.kind != "ObjCreate" && w.kind != "ObjShow" && w.kind != "ShellWindowCreated") continue;
+                if (w.qpc < e.t0InputQpc - MsToTicks(100)) continue;
+                if (w.qpc > e.t0InputQpc + MsToTicks(2000)) continue;
+                const uint32_t wEffPid = (w.appPid != 0 && w.appPid != w.pid) ? w.appPid : w.pid;
+                if (wEffPid == a.effPid || w.pid == a.effPid) { humanDriven = true; break; }
+            }
+        }
+        if (humanDriven) {
+            // GetTickCount 只有约 15.6ms 量化，推算出的输入时刻可能略微晚于它引发的窗口事件，
+            // 这里钳到事件时刻，避免出现「T0 晚于 T1b」这种倒挂。
+            a.t0 = (e.t0InputQpc < e.qpc) ? e.t0InputQpc : e.qpc;
             a.t0Source = "lastInput";
         } else {
             a.t0 = e.qpc;

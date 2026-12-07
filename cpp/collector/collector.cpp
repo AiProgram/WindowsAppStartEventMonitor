@@ -131,6 +131,8 @@ TRACEHANDLE StartSession(uint32_t* outError) {
     props->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props->Wnode.ClientContext = 1;  // QPC 时间戳
     props->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    props->FlushTimer = 1;      // 关键：不设它，实时会话只在缓冲区填满时才投递事件
+    props->BufferSize = 16;     // 每缓冲 16KB，让 flush 更及时
     props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
     wcscpy_s(reinterpret_cast<wchar_t*>(buf.data() + props->LoggerNameOffset), 256, g_sessionName.c_str());
 
@@ -140,6 +142,8 @@ TRACEHANDLE StartSession(uint32_t* outError) {
     props->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props->Wnode.ClientContext = 1;
     props->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    props->FlushTimer = 1;      // 关键：不设它，实时会话只在缓冲区填满时才投递事件
+    props->BufferSize = 16;     // 每缓冲 16KB，让 flush 更及时
     props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
     wcscpy_s(reinterpret_cast<wchar_t*>(buf.data() + props->LoggerNameOffset), 256, g_sessionName.c_str());
 
