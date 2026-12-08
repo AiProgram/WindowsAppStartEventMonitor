@@ -37,6 +37,10 @@ $targets = @(
     @{ name = "agent";  src = "cpp\agent\agent.cpp";  libs = "user32.lib dwmapi.lib advapi32.lib shell32.lib" },
     @{ name = "fusion"; src = "cpp\fusion\fusion.cpp"; libs = "user32.lib" }
     @{ name = "collector"; src = "cpp\collector\collector.cpp"; libs = "advapi32.lib tdh.lib" }
+    # 与 C# 三个探针一一对应的纯 C++ 版
+    @{ name = "etwproc";    src = "cpp\etwproc\etwproc.cpp";       libs = "advapi32.lib tdh.lib" }
+    @{ name = "winevt";     src = "cpp\winevt\winevt.cpp";         libs = "user32.lib" }
+    @{ name = "probreport"; src = "cpp\provreport\provreport.cpp"; libs = "user32.lib version.lib" }
 )
 
 $cmdLines = @("call `"$vcvars`" >nul")

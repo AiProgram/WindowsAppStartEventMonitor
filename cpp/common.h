@@ -72,6 +72,25 @@ inline std::string ToUtf8(std::wstring_view w) {
     return out;
 }
 
+inline std::wstring ToWide(std::string_view s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+// 控制台输出：不要用 fwprintf —— 默认 "C" locale 下宽字符里的中文会被吞掉
+inline void ErrLine(const std::wstring& msg) {
+    fprintf(stderr, "%s\n", ToUtf8(msg).c_str());
+    fflush(stderr);
+}
+
+inline void InfoLine(const std::wstring& msg) {
+    printf("%s\n", ToUtf8(msg).c_str());
+}
+
 inline std::string JsonEscape(std::string_view s) {
     std::string o;
     o.reserve(s.size() + 8);
@@ -95,10 +114,40 @@ inline std::string JsonEscape(std::string_view s) {
     return o;
 }
 
+// ---------------------------------------------------------------- 文件
+// 逐级创建父目录。命令行给的输出路径通常带子目录，缺了它 _wfopen_s 会直接失败。
+inline void EnsureParentDir(const std::wstring& path) {
+    const size_t pos = path.find_last_of(L"\\/");
+    if (pos == std::wstring::npos || pos == 0) return;
+    const std::wstring dir = path.substr(0, pos);
+    std::wstring cur;
+    cur.reserve(dir.size());
+    for (size_t i = 0; i < dir.size(); ++i) {
+        cur += dir[i];
+        const bool separator = dir[i] == L'\\' || dir[i] == L'/';
+        const bool last = (i + 1 == dir.size());
+        if (!separator && !last) continue;
+        // "D:\" 这种根已存在，CreateDirectory 会返回 ERROR_ALREADY_EXISTS，忽略即可
+        if (cur.size() == 3 && cur[1] == L':') continue;
+        CreateDirectoryW(cur.c_str(), nullptr);
+    }
+}
+
+// UTF-8 无 BOM 写文本（报告用）
+inline bool WriteTextUtf8(const std::wstring& path, const std::string& text) {
+    EnsureParentDir(path);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return false;
+    const size_t n = fwrite(text.data(), 1, text.size(), f);
+    fclose(f);
+    return n == text.size();
+}
+
 // ---------------------------------------------------------------- JSONL 写出
 class JsonlWriter {
 public:
     explicit JsonlWriter(const std::wstring& path) {
+        EnsureParentDir(path);
         _wfopen_s(&f_, path.c_str(), L"wb");
     }
     ~JsonlWriter() { close(); }

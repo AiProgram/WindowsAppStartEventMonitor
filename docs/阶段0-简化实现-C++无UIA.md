@@ -24,14 +24,18 @@ cpp/
   agent/agent.cpp       用户会话：WinEvent + Shell hook + UWP 跳转 + 可交互近似 + TraceLogging 自报
   collector/collector.cpp 服务侧：TDH 消费 ETW（实时会话 + 离线 ETL 两种模式）
   fusion/fusion.cpp     融合：归因 + T0 判据 + T1a/T1b/T1c + 覆盖率报告
+  etwproc/etwproc.cpp   探针：Kernel-Process ETW（C# etw-proc 的 C++ 替代）
+  winevt/winevt.cpp     探针：WinEvent + Shell hook（C# win-evt 的 C++ 替代）
+  provreport/provreport.cpp 探针：信号覆盖率表（C# probe-report 的 C++ 替代）
   build.ps1             cl.exe（经 vcvars64），不引 CMake
 scripts/
-  demo-simplified.ps1   C#/C++ 同场景对照
+  demo-simplified.ps1   纯 C++ 端到端演示（-WithCSharp 才额外跑 C# 对照）
   demo-etl-loop.ps1     ETW 闭环验证（logman 建会话 → agent 自报 → TDH 解码）
   demo-human.ps1        真人点击验证（含操作提示与统计）
 ```
 
-约 1150 行 C++，零第三方依赖，产物合计 < 800KB。
+agent + collector + fusion 约 976 行；若把三个探针（etwproc / winevt / probreport）也算上，整套纯 C++ 工具链 2971 行、零第三方依赖、产物合计 1603 KB。
+探针移植的对应关系、输出保真度与实跑数据见 [阶段0-实测-纯C++工具链.md](./阶段0-实测-纯C++工具链.md)。
 
 ## 3. 四项关键能力
 
@@ -123,8 +127,9 @@ humanDriven = (inputAgeMs ≤ 300ms)                       // 最后一次输入
 
 ## 7. 结论
 
-1. **纯 C++ 够用**：约 1150 行、零依赖，归因与首次可见耗时都能做。
+1. **纯 C++ 够用**：归因与首次可见耗时都能做；整条 B 路线（含三个探针）2971 行、零第三方依赖。
 2. **UWP 跳转 + PPID 归并确实提升归因**，都不需要 UIA。
-3. **ETW 自报闭环双向打通**：实时 361/362，离线 408/408。
+3. **ETW 自报闭环双向打通**：实时 361/362，离线 408/408；探针并行启动后一次 55s 采集闭环 806/807。
 4. **T0 判据可用**：真人点击 12/12 落在 300ms 内；必须叠加"新窗口"条件才等价于"启动"。
 5. **`t1c − t1a` 仍是最稳的耗指标**，`t1c − t0` 依赖 T0 判据是否成立。
+6. **C# 探针已可整体移除**：`etwproc` / `winevt` / `probreport` 与 C# 版输出逐行一致，演示脚本不再需要 .NET。

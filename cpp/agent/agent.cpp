@@ -254,7 +254,7 @@ int wmain(int argc, wchar_t** argv) {
 
     JsonlWriter sink(outPath);
     if (!sink.ok()) {
-        fwprintf(stderr, L"无法写输出文件: %s\n", outPath.c_str());
+        ErrLine(L"无法写输出文件: " + outPath);
         return 3;
     }
     g_sink = &sink;
@@ -268,14 +268,14 @@ int wmain(int argc, wchar_t** argv) {
     wc.hInstance = inst;
     wc.lpszClassName = kClass;
     if (!RegisterClassExW(&wc)) {
-        fwprintf(stderr, L"RegisterClassEx 失败: %lu\n", GetLastError());
+        ErrLine(L"RegisterClassEx 失败: " + std::to_wstring(GetLastError()));
         return 3;
     }
 
     HWND hwnd = CreateWindowExW(0, kClass, L"AppObsCppAgent", 0, 0, 0, 0, 0,
                                 nullptr, nullptr, inst, nullptr);
     if (!hwnd) {
-        fwprintf(stderr, L"CreateWindowEx 失败: %lu\n", GetLastError());
+        ErrLine(L"CreateWindowEx 失败: " + std::to_wstring(GetLastError()));
         return 3;
     }
 

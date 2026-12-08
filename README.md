@@ -16,7 +16,8 @@
 | [docs/阶段0-可行性探针.md](./docs/阶段0-可行性探针.md) | **阶段 0 实现说明与实测结论**：三个探针工具、四个必须修正的前提假设（事件名本地化、时间戳时区、2 秒投递延迟、字段缺失）、实测覆盖率、已知缺陷 | 7 节 |
 | [docs/阶段0-实测-覆盖率.md](./docs/阶段0-实测-覆盖率.md) | 阶段 0 的一次完整实测样本（12 应用、覆盖率表、时间线原始数据） | 实测报告 |
 | [docs/阶段0-实测-Edge扇出.md](./docs/阶段0-实测-Edge扇出.md) | Edge 冷启动的多进程扇出专项实测（12 个进程 / 一次动作、ppid 归并、OpenProcess 拒绝） | 实测报告 |
-| [docs/阶段0-简化实现-C++无UIA.md](./docs/阶段0-简化实现-C++无UIA.md) | **简化实现（纯 C++ / 无 UIA）**：砍掉 UIA 后的数据契约、816 行实现、与 C# 版的逐项对照、`t1c−t1a` 口径 | 设计 + 实测 |
+| [docs/阶段0-简化实现-C++无UIA.md](./docs/阶段0-简化实现-C++无UIA.md) | **简化实现（纯 C++ / 无 UIA）**：砍掉 UIA 后的数据契约、实现、与 C# 版的逐项对照、`t1c−t1a` 口径 | 设计 + 实测 |
+| [docs/阶段0-实测-纯C++工具链.md](./docs/阶段0-实测-纯C++工具链.md) | **C# 探针的 C++ 逐个替换**：三个工具的对应关系、输出保真度逐行 diff、纯 C++ 端到端实跑（含 `collector` 闭环 806/807） | 实测报告 |
 | [docs/阶段0-实测-C++简化版.md](./docs/阶段0-实测-C++简化版.md) | C++ 简化版的覆盖率与时间线样本 | 实测报告 |
 | [docs/阶段0-实测-对照CSharp.md](./docs/阶段0-实测-对照CSharp.md) | 同一场景下 C# 探针的对照样本 | 实测报告 |
 | [docs/阶段0-实测-真人点击.md](./docs/阶段0-实测-真人点击.md) | 真人点击两轮汇总（127 动作、126 次 ≤300ms、采纳 52 次、inputAge 分布） | 实测报告 |
@@ -31,7 +32,7 @@
 
 **结论四：不要优先采用轮询、全局窗口钩子、DLL 注入或内核驱动。** 轮询必然漏掉毫秒级进程（架构缺陷，非调参问题）；`SetWindowsHookEx` 跨桌面无效且 `WINEVENT_INCONTEXT` 会向每个 GUI 进程注入 DLL；AMSI 与"打开应用观测"完全无关；内核驱动换来的是 EV 签名 + HLK + HVCI 的长期成本。
 
-**结论五：语言选型上，服务用 C++ 或 Rust，辅助进程用 C#/.NET。** 服务侧要求零 GC 抖动、可控回调路径、直接面对 `EVENT_RECORD`；辅助进程要调 UIA/MSAA、COM、WinForms 消息泵。
+**结论五：语言选型上，服务用 C++ 或 Rust；辅助进程的 C#/.NET 只在「要调 UIA/MSAA/COM/WinForms 消息泵」时才有必要。** 服务侧要求零 GC 抖动、可控回调路径、直接面对 `EVENT_RECORD`；辅助进程若砍掉 UIA（见 [简化实现](./docs/阶段0-简化实现-C++无UIA.md)），纯 Win32 的 `SetWinEventHook` + `RegisterShellHookWindow` 用 C++ 写只要 269 行，C# 的额外运行时负担就失去了理由——这也是本仓库把阶段 0 探针整体移植到 C++ 的原因。
 
 ## 推荐架构
 
@@ -73,17 +74,20 @@ Session 0（SYSTEM / 服务）                     Session 1..N（交互会话�
 
 | 路线 | 代码 | 依赖 | 结论 |
 |---|---|---|---|
-| **A. C# 探针**（阶段 0 原始验证） | `src/`（4 个工具，.NET 11） | .NET 运行时可免（AOT 可单文件），需 NuGet | 证明信号可用、暴露四个前提陷阱 |
-| **B. 纯 C++ 简化版**（无 UIA） | `cpp/`（agent + collector + fusion，约 1150 行） | 仅 MSVC + Windows SDK | 归因与 A 一致；UWP 跳转 / PPID 归并 / ETW 自报闭环已验证 |
+| **A. C# 探针**（阶段 0 原始验证） | `src/`（4 个工具，.NET 11） | .NET 运行时可免（AOT 可单文件），需 NuGet | 证明信号可用、暴露四个前提陷阱；**已被 B 路线逐个替换，仅作对照基线保留** |
+| **B. 纯 C++ 简化版 / 工具链**（无 UIA） | `cpp/`（6 个工具，约 2971 行） | 仅 MSVC + Windows SDK，零第三方库，产物 1.6 MB | 归因与 A 一致；UWP 跳转 / PPID 归并 / ETW 自报闭环已验证；**覆盖率报告与 C# 版逐行一致** |
 
 ```powershell
-# A 路线
+# A 路线（仅作对照基线）
 dotnet build AppObs.Probe.slnx -c Release
 powershell -ExecutionPolicy Bypass -File .\scripts\demo-phase0.ps1 -DurationSeconds 60
 
-# B 路线（C++ agent + fusion，产物 < 600KB）
+# B 路线：六个原生 exe（agent + collector + fusion + etwproc + winevt + probreport）
 powershell -ExecutionPolicy Bypass -File .\cpp\build.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\demo-simplified.ps1 -DurationSeconds 55
+
+# B 路线 + 顺带跑一遍 C# 版对照（缺产物自动跳过）
+powershell -ExecutionPolicy Bypass -File .\scripts\demo-simplified.ps1 -DurationSeconds 55 -WithCSharp
 
 # B 路线的 ETW 自报闭环验证（logman 建会话 → agent 自报 → TDH 解码 ETL）
 powershell -ExecutionPolicy Bypass -File .\scripts\demo-etl-loop.ps1 -DurationSeconds 28
@@ -94,7 +98,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\demo-human.ps1 -DurationSecon
 
 **简化版放弃了什么**：只测到 `t1c` 首次可见，`t1e`（内容稳定）/`t1f`（可交互）标记为 `degraded`；`confidence` 上限 0.8。**保留了什么**：A/B/C 归因、T1a/T1b/T1c、进程树扇出。详见 [docs/阶段0-简化实现-C++无UIA.md](./docs/阶段0-简化实现-C++无UIA.md)。
 
-## 阶段 0 探针（C# 版）
+## 阶段 0 探针（C# 版，已被 C++ 版替换）
 
 ```powershell
 dotnet build AppObs.Probe.slnx -c Release
@@ -103,12 +107,14 @@ dotnet build AppObs.Probe.slnx -c Release
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo-phase0.ps1 -DurationSeconds 60
 ```
 
-| 工具 | 职责 | 提权 |
-|---|---|---|
-| `etw-proc` | Kernel-Process ETW（Process `0x10` / Image `0x40`），打印字段、句柄探测与计数器 | 是 |
-| `win-evt` | WinEvent(out-of-context) + Shell hook | 否 |
-| `ident` | 六级身份解析链 | 否 |
-| `probe-report` | 生成信号覆盖率表 | 否 |
+| 工具 | 职责 | 提权 | C++ 版（B 路线，默认使用） |
+|---|---|---|---|
+| `etw-proc` | Kernel-Process ETW（Process `0x10` / Image `0x40`），打印字段、句柄探测与计数器 | 是 | `build\etwproc.exe` |
+| `win-evt` | WinEvent(out-of-context) + Shell hook | 否 | `build\winevt.exe` |
+| `ident` | 六级身份解析链 | 否 | —（未移植，身份解析已在 `etwproc` / `fusion` 内联） |
+| `probe-report` | 生成信号覆盖率表 | 否 | `build\probreport.exe` |
+
+两个版本的输出格式逐字一致：同一批原始 JSONL 分别跑 C# 与 C++ 报告，差异只有「生成时间格式」与一处小数写法。对照方法见 [docs/阶段0-实测-纯C++工具链.md](./docs/阶段0-实测-纯C++工具链.md)。
 
 实测要点（详细数据见 [docs/阶段0-可行性探针.md](./docs/阶段0-可行性探针.md)）：
 
@@ -120,6 +126,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo-phase0.ps1 -D
 - **多报是数量级问题**：Edge 一次冷启动产生 **12 个应用级进程**（11 × msedge.exe + 1 × identity_helper.exe），全部挂在同一主进程下；不归并就是 12 次「打开应用」。
 - **ETW 自报闭环成立**：agent 打 TraceLogging，服务侧 TDH 解码，ETL 回放与直写逐条一致（408/408）。
 - **GetLastInputInfo 只对真实点击有效**：脚本拉起应用的场景只有 1/11 能命中，其余必须回退到前台事件。
+- **C++ 版与 C# 版报告逐行一致**：同一批原始 JSONL 两版各跑一遍，A/B/C 判定、耗时、扇出、分组全同；纯 C++ 端到端一次 55s 采集得到 `etwEventsLost=0`、`deliveryLag P50 1915ms`、`collector` 闭环 806/807（[明细](./docs/阶段0-实测-纯C++工具链.md)）。
 
 ## 适用范围与免责
 

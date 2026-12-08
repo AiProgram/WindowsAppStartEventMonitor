@@ -5,7 +5,7 @@
 #   - 有多少次前台切换伴随 300ms 内的真实输入（= 人点的）
 #   - 这些动作的 T0 是否被采纳为 lastInput，以及 t1c−t0 的分布
 #
-# 只弹一次 UAC（etw-proc 需要提权）。
+# 只弹一次 UAC（etwproc 需要提权）。全部工具都是 build\ 下的原生 C++ exe。
 
 param(
     [int]$DurationSeconds = 40,
@@ -17,7 +17,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$etw = Join-Path $root "src\etw-proc\bin\Release\net11.0-windows\etw-proc.exe"
+$etw = Join-Path $root "build\etwproc.exe"
 $agent = Join-Path $root "build\agent.exe"
 $fusion = Join-Path $root "build\fusion.exe"
 foreach ($p in @($etw, $agent, $fusion)) { if (-not (Test-Path $p)) { throw "缺少 $p" } }

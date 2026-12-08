@@ -10,9 +10,9 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$etw = Join-Path $root "src\etw-proc\bin\Release\net11.0-windows\etw-proc.exe"
-$win = Join-Path $root "src\win-evt\bin\Release\net11.0-windows\win-evt.exe"
-$rep = Join-Path $root "src\probe-report\bin\Release\net11.0-windows\probe-report.exe"
+$etw = Join-Path $root "build\etwproc.exe"
+$win = Join-Path $root "build\winevt.exe"
+$rep = Join-Path $root "build\probreport.exe"
 foreach ($p in @($etw, $win, $rep)) {
     if (-not (Test-Path $p)) { throw "缺少构建产物: $p" }
 }
@@ -31,13 +31,13 @@ $winOut = Join-Path $out "edge-win.jsonl"
 $etwCounters = Join-Path $out "edge-etw.counters.json"
 $winCounters = Join-Path $out "edge-win.counters.json"
 
-Write-Host "=== 1/4 启动 etw-proc（UAC 提权） ==="
+Write-Host "=== 1/4 启动 etwproc（UAC 提权） ==="
 $etwProc = Start-Process -FilePath $etw `
     -ArgumentList @("-d", "$DurationSeconds", "-o", $etwOut, "--counters", $etwCounters, "--dump-first", "30") `
     -Verb RunAs -PassThru
 Start-Sleep -Seconds 2
 
-Write-Host "=== 2/4 启动 win-evt ==="
+Write-Host "=== 2/4 启动 winevt ==="
 $winProc = Start-Process -FilePath $win `
     -ArgumentList @("-d", "$DurationSeconds", "-o", $winOut, "--counters", $winCounters) `
     -PassThru -NoNewWindow
